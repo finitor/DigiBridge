@@ -18,7 +18,7 @@
 #include "usb/cdc_acm_host.h"
 #include "usb/usb_host.h"
 #include "usb/vcp.hpp"
-#include "usb/vcp_cp210x.hpp"
+#include "usb/vcp_ch34x.hpp"
 
 #if CONFIG_DIGIBRIDGE_TCI_RX
 #include "icom_lan.h"
@@ -125,7 +125,7 @@ esp_err_t cat_queue_control(const CatControl &control, uint32_t session)
 #endif
 #endif
 
-using esp_usb::CP210x;
+using esp_usb::CH34x;
 using esp_usb::VCP;
 
 static const char *TAG = "digibridge";
@@ -303,7 +303,7 @@ static bool on_serial_data(const uint8_t *data, size_t length, void *)
 static void on_serial_event(const cdc_acm_host_dev_event_data_t *event, void *)
 {
     if (event->type == CDC_ACM_HOST_DEVICE_DISCONNECTED) {
-        ESP_LOGW(TAG, "CP210x disconnected");
+        ESP_LOGW(TAG, "DE-19 CH34x disconnected");
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
         tci_stop_tx();
         radio_mode.store(0);
@@ -313,7 +313,7 @@ static void on_serial_event(const cdc_acm_host_dev_event_data_t *event, void *)
             ESP_LOGE(TAG, "Disconnect notification queue full");
         }
     } else if (event->type == CDC_ACM_HOST_ERROR) {
-        ESP_LOGE(TAG, "CP210x USB error: %d", event->data.error);
+        ESP_LOGE(TAG, "DE-19 CH34x USB error: %d", event->data.error);
     }
 }
 
@@ -377,7 +377,7 @@ extern "C" void app_main()
     (!CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST || CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_USB_LOAD)
     ESP_ERROR_CHECK(start_audio_capture_diagnostic());
 #endif
-    VCP::register_driver<CP210x>();
+    VCP::register_driver<CH34x>();
     if (xTaskCreate(usb_events, "usb_events", 4096, nullptr, 10, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Could not create USB host event task");
         return;
@@ -391,18 +391,18 @@ extern "C" void app_main()
     config.data_cb = on_serial_data;
 
     for (;;) {
-        ESP_LOGI(TAG, "Waiting for CP210x 10c4:ea60");
-        std::unique_ptr<CdcAcmDevice> serial(VCP::open(0x10c4, 0xea60, &config));
+        ESP_LOGI(TAG, "Waiting for DE-19 CH34x 1a86:7523");
+        std::unique_ptr<CdcAcmDevice> serial(VCP::open(0x1a86, 0x7523, &config));
         if (!serial) {
-            ESP_LOGW(TAG, "CP210x not opened; retrying");
+            ESP_LOGW(TAG, "DE-19 CH34x not opened; retrying");
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
-        ESP_LOGI(TAG, "CP210x opened");
+        ESP_LOGI(TAG, "DE-19 CH34x opened");
 #if CONFIG_DIGIBRIDGE_K3_CAT_TEST || CONFIG_DIGIBRIDGE_TCI_RX
         cdc_acm_line_coding_t line_coding = {};
-        line_coding.dwDTERate = 38400;
-        line_coding.bCharFormat = 0;
+        line_coding.dwDTERate = 19200;
+        line_coding.bCharFormat = 2; // 2 stop bits (G90)
         line_coding.bParityType = 0;
         line_coding.bDataBits = 8;
         esp_err_t err = serial->line_coding_set(&line_coding);
@@ -427,7 +427,7 @@ extern "C" void app_main()
             }
 #endif
         } else {
-            ESP_LOGE(TAG, "Cannot configure 38400 8N1: %s", esp_err_to_name(err));
+            ESP_LOGE(TAG, "Cannot configure 19200 8N2: %s", esp_err_to_name(err));
         }
 #else
         ESP_LOGI(TAG, "No baud, DTR, or RTS settings changed");
