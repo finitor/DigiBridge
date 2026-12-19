@@ -4,6 +4,7 @@
 
 #include "icom_lan.h"
 #include "audio_capture.h"
+#include "g90_civ.h"
 #include "tci_rx.h"
 
 #include <atomic>
@@ -34,7 +35,7 @@ constexpr uint16_t kAudioPort = 50003;
 
 // Advertise as IC-705 (0xA4): HF + 6m + 2m + 70cm, 2 antennas, DATA switch 1A 06.
 constexpr uint8_t kCivAddress = 0xA4;
-constexpr char kRadioName[] = "DigiBridge K3";
+constexpr char kRadioName[] = "DigiBridge";
 
 constexpr char kNvsNs[] = "icom_lan";
 constexpr char kNvsUserKey[] = "user";
@@ -269,6 +270,9 @@ struct K3State {
     std::atomic<uint8_t> antenna{1};    // 1/2
     std::atomic<uint8_t> rx_ant{0};     // 0/1 (K3 AR0/AR1)
     std::atomic<uint8_t> split{0};      // 0/1 (K3 FT0/FT1)
+    // G90 profile: CI-V-native meter values, served without K3 scaling.
+    std::atomic<uint16_t> smeter_civ{0};  // 0..241 Icom scale
+    std::atomic<uint16_t> power_civ{0};   // 0..255 raw 0x14 0A value
 };
 K3State k3;
 
@@ -447,6 +451,105 @@ void handle_civ_frame(UdpStream &civ, const uint8_t *frame, size_t len) {
     const uint8_t cmd = frame[4];
     const size_t payload_len = len - 6;  // bytes between cmd and FD
     const uint8_t *payload = frame + 5;
+    const bool is_g90 = digibridge_rig_type() == RigType::G90;
+
+    if (is_g90) {
+        // G90 profile: the radio speaks CI-V natively. Forward supported
+        // writes with the address rewritten 0xA4 -> 0x70; reads are served
+        // from cache below; PTT goes through modem-line RTS, not CI-V.
+        auto forward = [&]() {
+            uint8_t f[g90::kMaxFrame];
+            if (len > sizeof(f)) return;
+            std::memcpy(f, frame, len);
+            f[2] = g90::kAddress;
+            f[3] = g90::kController;
+            cat_queue_civ(f, len);
+        };
+        switch (cmd) {
+            case 0x05: {  // Set frequency
+                uint64_t hz = 0;
+                if (decode_bcd_freq(payload, payload_len, hz)) {
+                    forward();
+                    k3.freq_hz.store(hz);
+                    send_civ_ack(civ, true);
+                } else {
+                    send_civ_ack(civ, false);
+                }
+                return;
+            }
+            case 0x06:  // Set mode
+                if (payload_len >= 1) {
+                    forward();
+                    k3.mode.store(civ_mode_to_k3(payload[0], false));
+                    send_civ_ack(civ, true);
+                }
+                return;
+            case 0x26:  // Set mode/data/filter (write form has 3 payload bytes)
+                if (payload_len >= 4 && payload[0] == 0x00) {
+                    forward();
+                    k3.mode.store(civ_mode_to_k3(payload[1], payload[2] != 0));
+                    send_civ_ack(civ, true);
+                    return;
+                }
+                break;  // read form: fall through to cache reply below
+            case 0x1A:  // DATA switch -> 0x26 write on the G90
+                if (payload_len >= 1 && payload[0] == 0x06) {
+                    if (payload_len == 1) {
+                        const uint8_t md = k3.mode.load();
+                        const uint8_t body[4] = {0x1A, 0x06,
+                            static_cast<uint8_t>((md == 6 || md == 9) ? 1 : 0), 0x01};
+                        send_civ_reply(civ, body, sizeof(body));
+                    } else {
+                        const bool want_data = payload[1] != 0;
+                        const uint8_t cur = k3.mode.load();
+                        const uint8_t base = (cur == 1 || cur == 9) ? 0x00 : 0x01;
+                        const uint8_t body[] = {0x26, 0x00, base,
+                            static_cast<uint8_t>(want_data ? 1 : 0), 0x01};
+                        uint8_t f[g90::kMaxFrame];
+                        const size_t flen = g90::build_frame(body, sizeof(body), f, sizeof(f));
+                        if (flen) cat_queue_civ(f, flen);
+                        k3.mode.store(civ_mode_to_k3(base, want_data));
+                        send_civ_ack(civ, true);
+                    }
+                    return;
+                }
+                break;
+            case 0x0F:  // Split set
+                if (payload_len >= 1 && (payload[0] == 0x00 || payload[0] == 0x01)) {
+                    forward();
+                    k3.split.store(payload[0]);
+                    send_civ_ack(civ, true);
+                    return;
+                }
+                break;
+            case 0x14:  // RF power set forwards; other levels are cache-only
+                if (payload_len >= 3 && payload[0] == 0x0A) {
+                    forward();
+                    uint16_t v = 0;
+                    if (decode_bcd_255(payload + 1, v)) k3.power_civ.store(v);
+                    send_civ_ack(civ, true);
+                    return;
+                }
+                break;
+            case 0x1C:  // PTT via RTS
+                if (payload_len >= 2 && payload[0] == 0x00) {
+                    if (payload[1] != 0) {
+                        icom_tx_gen.fetch_add(1);
+                        last_tx_audio_us.store(esp_timer_get_time());
+                        icom_ptt_requested.store(true);
+                        cat_queue_ptt(true);
+                        ESP_LOGW(TAG, "Icom LAN requested G90 PTT ON (RTS)");
+                    } else {
+                        icom_lan_stop_tx();
+                    }
+                    send_civ_ack(civ, true);
+                    return;
+                }
+                break;
+            default:
+                break;
+        }
+    }
 
     switch (cmd) {
         case 0x03: {  // Read frequency
@@ -587,7 +690,8 @@ void handle_civ_frame(UdpStream &civ, const uint8_t *frame, size_t len) {
             } else if (sub == 0x0A) {  // RF Power (0..255 <-> K3 0..100 W)
                 if (payload_len == 1) {
                     uint8_t body[4] = {0x14, 0x0A, 0, 0};
-                    const uint16_t scaled = static_cast<uint16_t>((k3.rf_power.load() * 255u) / 100u);
+                    const uint16_t scaled = is_g90 ? k3.power_civ.load()
+                        : static_cast<uint16_t>((k3.rf_power.load() * 255u) / 100u);
                     encode_bcd_255(scaled, body + 2);
                     send_civ_reply(civ, body, sizeof(body));
                 } else if (payload_len >= 3) {
@@ -614,9 +718,12 @@ void handle_civ_frame(UdpStream &civ, const uint8_t *frame, size_t len) {
             if (payload[0] == 0x02) {
                 // K3 basic SM (K30): 0..6 = S0..S9, 6..15 = S9..S9+60.
                 // Icom CI-V 0x15 02: 0..120 = S0..S9, 120..241 = S9..S9+60.
+                // G90 already reports on the Icom scale; serve it raw.
                 const uint16_t sm = k3.smeter.load();
                 uint16_t icom_s = 0;
-                if (sm <= 6) {
+                if (is_g90) {
+                    icom_s = k3.smeter_civ.load();
+                } else if (sm <= 6) {
                     icom_s = static_cast<uint16_t>(sm * 20u);
                 } else {
                     const uint16_t above = (sm > 15) ? 9u : static_cast<uint16_t>(sm - 6u);
@@ -694,6 +801,13 @@ void handle_civ_frame(UdpStream &civ, const uint8_t *frame, size_t len) {
             } else {
                 send_civ_ack(civ, true);
             }
+            break;
+        }
+        case 0x26: {  // Read mode/data/filter
+            const uint8_t md = k3.mode.load();
+            const uint8_t body[5] = {0x26, 0x00, k3_mode_to_civ(md),
+                static_cast<uint8_t>((md == 6 || md == 9) ? 1 : 0), 0x01};
+            send_civ_reply(civ, body, sizeof(body));
             break;
         }
         case 0x21:
@@ -1146,8 +1260,62 @@ void icom_lan_stop_tx() {
     if (icom_ptt_requested.exchange(false)) {
         icom_tx_gen.fetch_add(1);
         audio_tx_flush();
-        cat_queue_raw("RX;TQ;");
-        ESP_LOGW(TAG, "Icom LAN requested K3 PTT OFF");
+        if (digibridge_rig_type() == RigType::G90) {
+            cat_queue_ptt(false);
+        } else {
+            cat_queue_raw("RX;TQ;");
+        }
+        ESP_LOGW(TAG, "Icom LAN requested PTT OFF");
+    }
+}
+
+void icom_lan_on_civ_reply(const uint8_t *frame, size_t len) {
+    // G90 reply: FE FE E0 70 <cmd> ... FD. Update the cached radio state
+    // that Icom LAN reads are served from.
+    if (!frame || len < 6 || frame[2] != 0xE0 || frame[3] != g90::kAddress) return;
+    const uint8_t cmd = frame[4];
+    const uint8_t *payload = frame + 5;
+    const size_t payload_len = len - 6;
+    uint16_t level = 0;
+    switch (cmd) {
+        case 0x03:
+        case 0x00: {
+            uint32_t hz = 0;
+            if (g90::decode_freq_bcd(payload, payload_len, hz)) k3.freq_hz.store(hz);
+            break;
+        }
+        case 0x04:
+            if (payload_len >= 1) {
+                const unsigned md = g90::civ_to_k3_mode(payload[0], false);
+                if (md) k3.mode.store(static_cast<uint8_t>(md));
+            }
+            break;
+        case 0x26:
+            if (payload_len >= 4 && payload[0] == 0x00) {
+                const unsigned md = g90::civ_to_k3_mode(payload[1], payload[2] != 0);
+                if (md) k3.mode.store(static_cast<uint8_t>(md));
+            }
+            break;
+        case 0x1C:
+            if (payload_len >= 2 && payload[0] == 0x00) k3.tx_on.store(payload[1] != 0);
+            break;
+        case 0x15:
+            if (payload_len >= 3 && payload[0] == 0x02 &&
+                g90::decode_level_bcd(payload + 1, payload_len - 1, level)) {
+                k3.smeter_civ.store(level > 241 ? 241 : level);
+            }
+            break;
+        case 0x14:
+            if (payload_len >= 3 && payload[0] == 0x0A &&
+                g90::decode_level_bcd(payload + 1, payload_len - 1, level)) {
+                k3.power_civ.store(level);
+            }
+            break;
+        case 0x0F:
+            if (payload_len >= 1) k3.split.store(payload[0] != 0 ? 1 : 0);
+            break;
+        default:
+            break;
     }
 }
 

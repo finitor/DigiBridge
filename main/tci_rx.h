@@ -28,7 +28,7 @@ void cat_cancel_tx();
 
 enum class RigType : uint8_t {
     K3 = 0,
-    RigTBD = 1,
+    G90 = 1,  // Xiegu G90 via DE-19 (was RigTBD placeholder)
 };
 
 enum class ProtocolMode : uint8_t {

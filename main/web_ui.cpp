@@ -277,7 +277,7 @@ button.warn{background:#fff0f0;border-color:#c66;color:#900}
       <label>Rig CAT
         <select id="rigSel">
           <option value="K3">Elecraft K3</option>
-          <option value="RigTBD">RigTBD (idle)</option>
+          <option value="G90">Xiegu G90 (DE-19)</option>
         </select>
       </label>
       <button type="button" onclick="run('rig '+rigSel.value)">Apply</button>

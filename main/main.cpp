@@ -9,6 +9,7 @@
 #endif
 
 #include "board_config.h"
+#include "g90_civ.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -203,8 +204,13 @@ static void on_new_device(usb_device_handle_t device)
 
 static QueueHandle_t raw_cat_queue = nullptr;
 
+enum class RawCatKind : uint8_t { Text, CivFrame, PttOn, PttOff };
+
 struct RawCatCmd {
-    char text[32];
+    RawCatKind kind = RawCatKind::Text;
+    char text[32] = {};
+    uint8_t frame[g90::kMaxFrame] = {};
+    uint8_t frame_len = 0;
 };
 
 esp_err_t cat_queue_raw(const char *cmd)
@@ -213,14 +219,127 @@ esp_err_t cat_queue_raw(const char *cmd)
         return ESP_ERR_INVALID_STATE;
     }
     RawCatCmd item = {};
+    item.kind = RawCatKind::Text;
     std::snprintf(item.text, sizeof(item.text), "%s", cmd);
     return xQueueSend(raw_cat_queue, &item, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
+
+esp_err_t cat_queue_civ(const uint8_t *frame, size_t len)
+{
+    if (!raw_cat_queue || !frame || len == 0 || len > g90::kMaxFrame) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    RawCatCmd item = {};
+    item.kind = RawCatKind::CivFrame;
+    std::memcpy(item.frame, frame, len);
+    item.frame_len = static_cast<uint8_t>(len);
+    return xQueueSend(raw_cat_queue, &item, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t cat_queue_ptt(bool on)
+{
+    if (!raw_cat_queue) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    RawCatCmd item = {};
+    item.kind = on ? RawCatKind::PttOn : RawCatKind::PttOff;
+    return xQueueSend(raw_cat_queue, &item, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+#if CONFIG_DIGIBRIDGE_TCI_RX
+// One complete G90 CI-V frame. Echoes of our own TX frames (to 0x70, from
+// 0xE0) are skipped; only replies (to 0xE0, from 0x70) update state.
+static void on_g90_frame(const uint8_t *frame, size_t length)
+{
+    if (length < 6 || frame[2] != g90::kController || frame[3] != g90::kAddress) {
+        return;
+    }
+    icom_lan_on_civ_reply(frame, length);
+    const uint8_t cmd = frame[4];
+    const uint8_t *payload = frame + 5;
+    const size_t payload_len = length - 6;
+    if (cmd == 0x03 || cmd == 0x00) {  // frequency reply / transceive
+        uint32_t hz = 0;
+        if (g90::decode_freq_bcd(payload, payload_len, hz)) {
+            last_k3_reply.store(xTaskGetTickCount());
+            k3_reply_seen.store(true);
+            tci_rx_frequency(hz);
+        }
+    }
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    else if (cmd == 0x26 && payload_len >= 4 && payload[0] == 0x00) {
+        const unsigned mode = g90::civ_to_k3_mode(payload[1], payload[2] != 0);
+        if (mode != 0) {
+            radio_mode.store(mode);
+            data_mode.store(0);
+            last_mode_reply.store(xTaskGetTickCount());
+            tci_rx_mode(mode, 0);
+        } else {
+            ESP_LOGW(TAG, "Unsupported G90 mode reply %02x", payload[1]);
+        }
+    } else if (cmd == 0x04 && payload_len >= 1) {
+        const unsigned mode = g90::civ_to_k3_mode(payload[0], false);
+        if (mode != 0 && radio_mode.load() != 6 && radio_mode.load() != 9) {
+            radio_mode.store(mode);
+            data_mode.store(0);
+            last_mode_reply.store(xTaskGetTickCount());
+            tci_rx_mode(mode, 0);
+        }
+    } else if (cmd == 0x1C && payload_len >= 2 && payload[0] == 0x00) {
+        const bool tx = payload[1] != 0;
+        last_ptt_reply.store(xTaskGetTickCount());
+        if (tx) {
+            awaiting_tx_reply.store(false);
+        }
+        if (!tx && rx_query_sent.exchange(false) &&
+            rx_query_epoch.load() == cancel_epoch.load()) {
+            stop_tx.store(false);
+        }
+        tci_rx_ptt(tx);
+    } else if (cmd == 0xFA) {
+        ESP_LOGE(TAG, "G90 rejected a CI-V command (NG)");
+        tci_stop_tx();
+    }
+#endif
+}
+
+static void on_g90_serial_data(const uint8_t *data, size_t length)
+{
+    static uint8_t frame[g90::kMaxFrame];
+    static size_t used = 0;
+    for (size_t i = 0; i < length; ++i) {
+        const uint8_t b = data[i];
+        if (used == 0) {
+            if (b == 0xFE) {
+                frame[used++] = b;
+            }
+        } else if (used == 1) {
+            if (b == 0xFE) {
+                frame[used++] = b;
+            } else {
+                used = 0;
+            }
+        } else if (used < sizeof(frame)) {
+            frame[used++] = b;
+            if (b == 0xFD) {
+                on_g90_frame(frame, used);
+                used = 0;
+            }
+        } else {
+            used = 0;  // overlong frame; resync on next FE FE
+        }
+    }
+}
+#endif
 
 static bool on_serial_data(const uint8_t *data, size_t length, void *)
 {
 #if CONFIG_DIGIBRIDGE_TCI_RX
     cat_rx_bytes.fetch_add(length);
+    if (digibridge_rig_type() == RigType::G90) {
+        on_g90_serial_data(data, length);
+        return true;
+    }
     static char reply[64];
     static size_t used = 0;
     static bool overflow = false;
@@ -329,6 +448,49 @@ static void usb_events(void *)
     }
 }
 
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+// A short sequence of G90 CI-V frames (and modem-line PTT actions) to send
+// one per 40 ms tick, mirroring the K3 text sequence mechanism.
+struct CivStep {
+    enum class Action : uint8_t { Send, RtsOn, RtsOff };
+    Action action = Action::Send;
+    uint8_t frame[g90::kMaxFrame] = {};
+    uint8_t frame_len = 0;
+};
+struct CivSeq {
+    CivStep steps[8];
+    int count = 0;
+    int idx = 0;
+    bool active() const { return idx < count; }
+    void clear() { count = 0; idx = 0; }
+    void push_frame(const uint8_t *body, size_t body_len)
+    {
+        if (count >= 8) return;
+        CivStep &step = steps[count];
+        step.action = CivStep::Action::Send;
+        step.frame_len = static_cast<uint8_t>(
+            g90::build_frame(body, body_len, step.frame, sizeof(step.frame)));
+        if (step.frame_len) ++count;
+    }
+    void push_raw_frame(const uint8_t *frame, size_t len)
+    {
+        if (count >= 8 || len > g90::kMaxFrame) return;
+        CivStep &step = steps[count];
+        step.action = CivStep::Action::Send;
+        std::memcpy(step.frame, frame, len);
+        step.frame_len = static_cast<uint8_t>(len);
+        ++count;
+    }
+    void push_action(CivStep::Action action)
+    {
+        if (count >= 8) return;
+        steps[count].action = action;
+        steps[count].frame_len = 0;
+        ++count;
+    }
+};
+#endif
+
 extern "C" void app_main()
 {
 #if CONFIG_DIGIBRIDGE_TCI_RX
@@ -401,8 +563,13 @@ extern "C" void app_main()
         ESP_LOGI(TAG, "DE-19 CH34x opened");
 #if CONFIG_DIGIBRIDGE_K3_CAT_TEST || CONFIG_DIGIBRIDGE_TCI_RX
         cdc_acm_line_coding_t line_coding = {};
-        line_coding.dwDTERate = 19200;
-        line_coding.bCharFormat = 2; // 2 stop bits (G90)
+#if CONFIG_DIGIBRIDGE_TCI_RX
+        const bool g90_rig = digibridge_rig_type() == RigType::G90;
+#else
+        const bool g90_rig = true;
+#endif
+        line_coding.dwDTERate = g90_rig ? 19200 : 38400;
+        line_coding.bCharFormat = g90_rig ? 2 : 0;  // G90: 2 stop bits; K3: 1
         line_coding.bParityType = 0;
         line_coding.bDataBits = 8;
         esp_err_t err = serial->line_coding_set(&line_coding);
@@ -427,7 +594,7 @@ extern "C" void app_main()
             }
 #endif
         } else {
-            ESP_LOGE(TAG, "Cannot configure 19200 8N2: %s", esp_err_to_name(err));
+            ESP_LOGE(TAG, "Cannot configure CAT line coding: %s", esp_err_to_name(err));
         }
 #else
         ESP_LOGI(TAG, "No baud, DTR, or RTS settings changed");
@@ -444,9 +611,7 @@ extern "C" void app_main()
             TickType_t next_cat_report = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
             uint32_t poll_count = 0;
             RigType last_rig = digibridge_rig_type();
-            if (last_rig == RigType::RigTBD) {
-                ESP_LOGW(TAG, "Rig profile 'RigTBD' selected; CAT driver not yet implemented (CAT idle)");
-            }
+            ESP_LOGI(TAG, "Rig profile: %s", digibridge_rig_name(last_rig));
 #if CONFIG_DIGIBRIDGE_CAT_ISOLATION_TEST
             const TickType_t isolation_start = xTaskGetTickCount();
             unsigned last_phase = UINT32_MAX;
@@ -454,46 +619,61 @@ extern "C" void app_main()
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
             uint32_t serviced_cancel = UINT32_MAX;
             char sequence[64] = {};
+            CivSeq civ_seq;
             uint32_t sequence_session = 0;
             bool receive_sequence = false;
             TickType_t next_command = 0;
+            auto sequence_active = [&]() { return sequence[0] != '\0' || civ_seq.active(); };
 #endif
             while (xQueueReceive(disconnect_queue, &disconnected, 0) != pdTRUE) {
                 tci_tx_watchdog();
                 const RigType cur_rig = digibridge_rig_type();
+                const bool is_g90 = cur_rig == RigType::G90;
                 if (cur_rig != last_rig) {
                     last_rig = cur_rig;
-                    if (cur_rig == RigType::RigTBD) {
-                        ESP_LOGW(TAG, "Rig profile switched to 'RigTBD'; pausing K3 CAT");
-                    } else {
-                        ESP_LOGI(TAG, "Rig profile switched to '%s'; resuming CAT",
-                                 digibridge_rig_name(cur_rig));
-                    }
-                }
-                if (cur_rig == RigType::RigTBD) {
-                    if (raw_cat_queue) {
-                        RawCatCmd discard = {};
-                        while (xQueueReceive(raw_cat_queue, &discard, 0) == pdTRUE) {}
-                    }
+                    ESP_LOGI(TAG, "Rig profile switched to '%s'", digibridge_rig_name(cur_rig));
+                    // Safe state first: drop modem-line PTT, clear queued work
+                    // and stale status, then match the new rig's line coding.
+                    serial->set_control_line_state(false, false);
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
+                    sequence[0] = '\0';
+                    civ_seq.clear();
+                    sequence_session = 0;
+                    radio_mode.store(0);
+                    data_mode.store(4);
                     if (control_queue) {
                         QueuedControl discard = {};
                         while (xQueueReceive(control_queue, &discard, 0) == pdTRUE) {}
                     }
 #endif
-                    vTaskDelay(pdMS_TO_TICKS(50));
-                    continue;
+                    if (raw_cat_queue) {
+                        RawCatCmd discard = {};
+                        while (xQueueReceive(raw_cat_queue, &discard, 0) == pdTRUE) {}
+                    }
+                    k3_reply_seen.store(false);
+                    tci_rx_frequency(0);
+                    cdc_acm_line_coding_t coding = {};
+                    coding.dwDTERate = is_g90 ? 19200 : 38400;
+                    coding.bCharFormat = is_g90 ? 2 : 0;
+                    coding.bParityType = 0;
+                    coding.bDataBits = 8;
+                    const esp_err_t coding_err = serial->line_coding_set(&coding);
+                    if (coding_err != ESP_OK) {
+                        ESP_LOGE(TAG, "Cannot set line coding for %s: %s",
+                                 digibridge_rig_name(cur_rig), esp_err_to_name(coding_err));
+                    }
+                    next_poll = 0;
                 }
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
                 if (awaiting_tx_reply.load() &&
                     xTaskGetTickCount() - tx_requested_at.load() > pdMS_TO_TICKS(1500)) {
-                    ESP_LOGE(TAG, "K3 did not confirm PTT within 1500 ms; requesting RX");
+                    ESP_LOGE(TAG, "Radio did not confirm PTT within 1500 ms; requesting RX");
                     tci_stop_tx();
                 }
 #endif
                 if (k3_reply_seen.load() &&
                     xTaskGetTickCount() - last_k3_reply.load() > pdMS_TO_TICKS(6000)) {
-                    ESP_LOGW(TAG, "K3 VFO reply timed out");
+                    ESP_LOGW(TAG, "Radio VFO reply timed out");
                     k3_reply_seen.store(false);
                     tci_rx_frequency(0);
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
@@ -509,23 +689,33 @@ extern "C" void app_main()
                      || now - last_ptt_reply.load() > pdMS_TO_TICKS(6000)
 #endif
                      )) {
-                    ESP_LOGE(TAG, "K3 mode/PTT status timed out; requesting RX");
+                    ESP_LOGE(TAG, "Radio mode/PTT status timed out; requesting RX");
                     radio_mode.store(0);
                     tci_rx_frequency(0);
                     tci_stop_tx();
                 }
                 if (sequence_session && !tci_control_session(sequence_session)) {
                     sequence[0] = '\0';
+                    civ_seq.clear();
                     sequence_session = 0;
                 }
                 if (stop_tx.load() && serviced_cancel != cancel_epoch.load()) {
                     serviced_cancel = cancel_epoch.load();
-                    std::strcpy(sequence, "RX;TQ;");
+                    sequence[0] = '\0';
+                    civ_seq.clear();
+                    if (is_g90) {
+                        // RTS off is the unkey; then confirm RX via PTT read.
+                        civ_seq.push_action(CivStep::Action::RtsOff);
+                        const uint8_t ptt_read[] = {0x1C, 0x00};
+                        civ_seq.push_frame(ptt_read, sizeof(ptt_read));
+                    } else {
+                        std::strcpy(sequence, "RX;TQ;");
+                    }
                     sequence_session = 0;
                     receive_sequence = true;
                     next_command = now;
                 }
-                if (!sequence[0] && !stop_tx.load()) {
+                if (!sequence_active() && !stop_tx.load()) {
                     // Service latest-wins frequency requests before control_queue so
                     // split/repeater key-down tunes VFO A before TX; and key-up
                     // restores RX frequency immediately after RX; completes.
@@ -541,7 +731,15 @@ extern "C" void app_main()
                             now - pf.queued_at > pdMS_TO_TICKS(2000)) {
                             ESP_LOGW(TAG, "Discarding stale CAT frequency request");
                         } else {
-                            std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;", pf.hz);
+                            if (is_g90) {
+                                uint8_t body[6] = {0x05};
+                                g90::encode_freq_bcd(pf.hz, body + 1);
+                                civ_seq.push_frame(body, sizeof(body));
+                                const uint8_t read[] = {0x03};
+                                civ_seq.push_frame(read, sizeof(read));
+                            } else {
+                                std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;", pf.hz);
+                            }
                             ESP_LOGI(TAG, "TCI requested VFO A %" PRIu32 " Hz", pf.hz);
                             sequence_session = pf.session;
                             receive_sequence = false;
@@ -549,7 +747,43 @@ extern "C" void app_main()
                     } else {
                         RawCatCmd raw_cmd = {};
                         if (raw_cat_queue && xQueueReceive(raw_cat_queue, &raw_cmd, 0) == pdTRUE) {
-                            std::snprintf(sequence, sizeof(sequence), "%s", raw_cmd.text);
+                            if (raw_cmd.kind == RawCatKind::CivFrame) {
+                                if (is_g90) {
+                                    civ_seq.push_raw_frame(raw_cmd.frame, raw_cmd.frame_len);
+                                } else {
+                                    ESP_LOGW(TAG, "CI-V frame queued while K3 profile active; dropped");
+                                }
+                            } else if (raw_cmd.kind == RawCatKind::PttOn ||
+                                       raw_cmd.kind == RawCatKind::PttOff) {
+                                if (is_g90) {
+                                    civ_seq.push_action(raw_cmd.kind == RawCatKind::PttOn
+                                                            ? CivStep::Action::RtsOn
+                                                            : CivStep::Action::RtsOff);
+                                    const uint8_t ptt_read[] = {0x1C, 0x00};
+                                    civ_seq.push_frame(ptt_read, sizeof(ptt_read));
+                                    ESP_LOGW(TAG, "Modem-line PTT %s requested",
+                                             raw_cmd.kind == RawCatKind::PttOn ? "ON" : "OFF");
+                                } else {
+                                    std::strcpy(sequence, raw_cmd.kind == RawCatKind::PttOn
+                                                               ? "TX;TQ;" : "RX;TQ;");
+                                }
+                            } else if (is_g90) {
+                                // Translate the few K3 text commands other
+                                // modules still emit; drop the rest loudly.
+                                if (std::strcmp(raw_cmd.text, "FT1;FT;") == 0 ||
+                                    std::strcmp(raw_cmd.text, "FT0;FT;") == 0) {
+                                    const uint8_t body[] = {0x0F,
+                                        static_cast<uint8_t>(raw_cmd.text[2] == '1' ? 1 : 0)};
+                                    civ_seq.push_frame(body, sizeof(body));
+                                    const uint8_t read[] = {0x0F};
+                                    civ_seq.push_frame(read, sizeof(read));
+                                } else {
+                                    ESP_LOGW(TAG, "K3 text CAT '%s' not supported on G90; dropped",
+                                             raw_cmd.text);
+                                }
+                            } else {
+                                std::snprintf(sequence, sizeof(sequence), "%s", raw_cmd.text);
+                            }
                             sequence_session = 0;
                             receive_sequence = false;
                         } else {
@@ -561,15 +795,36 @@ extern "C" void app_main()
                                  request.cancel_epoch != cancel_epoch.load())) {
                                 ESP_LOGW(TAG, "Discarding stale CAT control request");
                             } else if (request.control.kind == CatControlKind::Frequency) {
-                                std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;",
-                                              request.control.value);
+                                if (is_g90) {
+                                    uint8_t body[6] = {0x05};
+                                    g90::encode_freq_bcd(request.control.value, body + 1);
+                                    civ_seq.push_frame(body, sizeof(body));
+                                    const uint8_t read[] = {0x03};
+                                    civ_seq.push_frame(read, sizeof(read));
+                                } else {
+                                    std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;",
+                                                  request.control.value);
+                                }
                                 ESP_LOGI(TAG, "TCI requested VFO A %" PRIu32 " Hz", request.control.value);
                             } else if (request.control.kind == CatControlKind::Mode) {
                                 const bool data_needed =
                                     request.control.value == 6 || request.control.value == 9;
                                 if (radio_mode.load() == request.control.value &&
                                     (!data_needed || data_mode.load() == 0)) {
-                                    // Already in the requested mode; skip redundant MD;/DT; round-trip.
+                                    // Already in the requested mode; skip redundant round-trip.
+                                } else if (is_g90) {
+                                    uint8_t civ_mode = 0;
+                                    bool data_on = false;
+                                    if (g90::k3_mode_to_civ(request.control.value, civ_mode, data_on)) {
+                                        const uint8_t body[] = {0x26, 0x00, civ_mode,
+                                            static_cast<uint8_t>(data_on ? 1 : 0), 0x01};
+                                        civ_seq.push_frame(body, sizeof(body));
+                                        const uint8_t read[] = {0x26, 0x00};
+                                        civ_seq.push_frame(read, sizeof(read));
+                                    } else {
+                                        ESP_LOGW(TAG, "Unsupported mode request %" PRIu32,
+                                                 request.control.value);
+                                    }
                                 } else {
                                     std::snprintf(sequence, sizeof(sequence), "MD%" PRIu32 ";%sMD;DT;",
                                                   request.control.value,
@@ -581,6 +836,11 @@ extern "C" void app_main()
                                     data_mode.load() >= 2) {
                                     ESP_LOGE(TAG, "CAT PTT not supported in FSK-D or PSK-D; select DATA A");
                                     tci_stop_tx();
+                                } else if (is_g90) {
+                                    civ_seq.push_action(CivStep::Action::RtsOn);
+                                    const uint8_t ptt_read[] = {0x1C, 0x00};
+                                    civ_seq.push_frame(ptt_read, sizeof(ptt_read));
+                                    ESP_LOGW(TAG, "TCI requested G90 PTT ON (RTS)");
                                 } else {
                                     std::strcpy(sequence, "TX;TQ;");
                                     ESP_LOGW(TAG, "TCI requested K3 PTT ON");
@@ -588,10 +848,17 @@ extern "C" void app_main()
 #else
                                 ESP_LOGE(TAG, "Discarding disabled CAT PTT request");
 #endif
+                            } else if (is_g90) {
+                                const uint8_t freq[] = {0x03};
+                                const uint8_t mode[] = {0x26, 0x00};
+                                const uint8_t ptt[] = {0x1C, 0x00};
+                                civ_seq.push_frame(freq, sizeof(freq));
+                                civ_seq.push_frame(mode, sizeof(mode));
+                                civ_seq.push_frame(ptt, sizeof(ptt));
                             } else {
                                 std::strcpy(sequence, "FA;MD;DT;TQ;");
                             }
-                            if (sequence[0]) {
+                            if (sequence_active()) {
                                 sequence_session = request.session;
                                 receive_sequence = false;
                             }
@@ -599,28 +866,55 @@ extern "C" void app_main()
                         }
                     }
                 }
-                if (!sequence[0] && !stop_tx.load() &&
+                if (!sequence_active() && !stop_tx.load() &&
                     (tci_tx_confirm_pending() || icom_lan_tx_confirm_pending()) &&
                     now >= next_command) {
-                    std::strcpy(sequence, "TQ;");
+                    if (is_g90) {
+                        const uint8_t ptt_read[] = {0x1C, 0x00};
+                        civ_seq.push_frame(ptt_read, sizeof(ptt_read));
+                    } else {
+                        std::strcpy(sequence, "TQ;");
+                    }
                     sequence_session = 0;
                     receive_sequence = false;
                 }
-                if (!sequence[0] && now >= next_poll &&
+                if (!sequence_active() && now >= next_poll &&
                     !tci_tx_confirm_pending() && !icom_lan_tx_confirm_pending()) {
+                    if (is_g90) {
+                        const uint8_t freq[] = {0x03};
+                        const uint8_t mode[] = {0x26, 0x00};
+                        civ_seq.push_frame(freq, sizeof(freq));
+                        civ_seq.push_frame(mode, sizeof(mode));
 #if CONFIG_DIGIBRIDGE_TCI_PTT
-                    if (icom_lan_client_active()) {
-                        if ((poll_count & 1u) == 0) {
-                            std::strcpy(sequence, "FA;MD;DT;TQ;SQ;PC;SM;AN;AR;");
-                        } else {
-                            std::strcpy(sequence, "FA;MD;DT;TQ;SM;FT;RG;PA;RA;");
+                        const uint8_t ptt[] = {0x1C, 0x00};
+                        const uint8_t smeter[] = {0x15, 0x02};
+                        civ_seq.push_frame(ptt, sizeof(ptt));
+                        civ_seq.push_frame(smeter, sizeof(smeter));
+                        if (icom_lan_client_active()) {
+                            if ((poll_count & 1u) == 0) {
+                                const uint8_t power[] = {0x14, 0x0A};
+                                civ_seq.push_frame(power, sizeof(power));
+                            } else {
+                                const uint8_t split[] = {0x0F};
+                                civ_seq.push_frame(split, sizeof(split));
+                            }
                         }
-                    } else {
-                        std::strcpy(sequence, "FA;MD;DT;TQ;SM;");
-                    }
-#else
-                    std::strcpy(sequence, "FA;MD;DT;");
 #endif
+                    } else {
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+                        if (icom_lan_client_active()) {
+                            if ((poll_count & 1u) == 0) {
+                                std::strcpy(sequence, "FA;MD;DT;TQ;SQ;PC;SM;AN;AR;");
+                            } else {
+                                std::strcpy(sequence, "FA;MD;DT;TQ;SM;FT;RG;PA;RA;");
+                            }
+                        } else {
+                            std::strcpy(sequence, "FA;MD;DT;TQ;SM;");
+                        }
+#else
+                        std::strcpy(sequence, "FA;MD;DT;");
+#endif
+                    }
                     sequence_session = 0;
                     receive_sequence = false;
                     next_poll = now + pdMS_TO_TICKS(cat_poll_ms);
@@ -633,6 +927,46 @@ extern "C" void app_main()
                         tci_stop_tx();
                     } else {
                         next_command = now + pdMS_TO_TICKS(40);
+                    }
+                }
+                if (civ_seq.active() && now >= next_command) {
+                    const CivStep step = civ_seq.steps[civ_seq.idx++];
+                    if (!civ_seq.active()) {
+                        civ_seq.clear();
+                    }
+                    next_command = now + pdMS_TO_TICKS(40);
+                    if (step.action == CivStep::Action::RtsOn) {
+                        tx_requested_at.store(now);
+                        awaiting_tx_reply.store(true);
+                        const esp_err_t rts_err = serial->set_control_line_state(false, true);
+                        if (rts_err != ESP_OK) {
+                            ESP_LOGE(TAG, "Cannot assert RTS PTT: %s", esp_err_to_name(rts_err));
+                            awaiting_tx_reply.store(false);
+                            tci_stop_tx();
+                        } else {
+                            ESP_LOGW(TAG, "RTS PTT asserted (DTR off)");
+                        }
+                    } else if (step.action == CivStep::Action::RtsOff) {
+                        const esp_err_t rts_err = serial->set_control_line_state(false, false);
+                        if (rts_err != ESP_OK) {
+                            ESP_LOGE(TAG, "Cannot drop RTS PTT: %s", esp_err_to_name(rts_err));
+                        } else {
+                            ESP_LOGW(TAG, "RTS PTT dropped");
+                        }
+                    } else if (step.frame_len) {
+                        if (receive_sequence && step.frame_len >= 6 &&
+                            step.frame[4] == 0x1C && step.frame[5] == 0x00) {
+                            rx_query_epoch.store(serviced_cancel);
+                            rx_query_sent.store(true);
+                            receive_sequence = false;
+                        }
+                        const esp_err_t tx_err = serial->tx_blocking(
+                            const_cast<uint8_t *>(step.frame), step.frame_len, 200);
+                        if (tx_err != ESP_OK) {
+                            ESP_LOGE(TAG, "CI-V command failed: %s", esp_err_to_name(tx_err));
+                            civ_seq.clear();
+                            tci_stop_tx();
+                        }
                     }
                 }
 #else
@@ -658,8 +992,17 @@ extern "C" void app_main()
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
                     if (stop_tx.load() && serviced_cancel != cancel_epoch.load()) {
                         serviced_cancel = cancel_epoch.load();
-                        std::strcpy(command, "RX;");
-                        std::strcpy(sequence, "TQ;");
+                        civ_seq.clear();
+                        if (is_g90) {
+                            command[0] = '\0';
+                            civ_seq.push_action(CivStep::Action::RtsOff);
+                            const uint8_t ptt_read[] = {0x1C, 0x00};
+                            civ_seq.push_frame(ptt_read, sizeof(ptt_read));
+                            next_command = now;
+                        } else {
+                            std::strcpy(command, "RX;");
+                            std::strcpy(sequence, "TQ;");
+                        }
                         sequence_session = 0;
                         receive_sequence = true;
                     }
@@ -679,6 +1022,7 @@ extern "C" void app_main()
                         ESP_LOGE(TAG, "CAT command failed: %s", esp_err_to_name(query_err));
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
                         sequence[0] = '\0';
+                        civ_seq.clear();
                         tci_stop_tx();
 #endif
                     }
@@ -706,6 +1050,7 @@ extern "C" void app_main()
         }
         k3_reply_seen.store(false);
         tci_rx_frequency(0);
+        serial->set_control_line_state(false, false);  // never leave RTS keyed
         serial.reset();
 #else
         if (xQueueReceive(disconnect_queue, &disconnected, portMAX_DELAY) == pdTRUE) {

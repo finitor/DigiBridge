@@ -175,7 +175,8 @@ static constexpr ProtocolMode kDefaultProtocolMode =
     ProtocolMode::Tci;
 #endif
 static std::atomic<uint8_t> active_protocol{static_cast<uint8_t>(kDefaultProtocolMode)};
-static std::atomic<uint8_t> active_rig{static_cast<uint8_t>(RigType::K3)};
+// DE-19 branch: G90 is the default rig; K3 remains selectable.
+static std::atomic<uint8_t> active_rig{static_cast<uint8_t>(RigType::G90)};
 
 RigType digibridge_rig_type()
 {
@@ -187,8 +188,8 @@ const char *digibridge_rig_name(RigType rig)
     switch (rig) {
     case RigType::K3:
         return "K3";
-    case RigType::RigTBD:
-        return "RigTBD";
+    case RigType::G90:
+        return "G90";
     }
     return "K3";
 }
@@ -854,7 +855,7 @@ void tci_rx_ptt(bool on)
     const bool previous = transmitting.exchange(on);
 #endif
     if (previous != on) {
-        ESP_LOGI(TAG, "K3 reported TX/pseudo-TX %s (TQ)", on ? "ON" : "OFF");
+        ESP_LOGI(TAG, "Radio reported TX %s", on ? "ON" : "OFF");
         if (!on && ptt_requested.load()) {
             tci_stop_tx();
         }
@@ -2055,17 +2056,17 @@ static void handle_rig_cmd(const char *arg)
         ++arg;
     }
     if (*arg == '\0') {
-        console_printf("Rig profile: %s (options: K3 | RigTBD).\n",
+        console_printf("Rig profile: %s (options: K3 | G90).\n",
                        digibridge_rig_name(digibridge_rig_type()));
         return;
     }
     RigType next = RigType::K3;
     if (strcasecmp(arg, "k3") == 0) {
         next = RigType::K3;
-    } else if (strcasecmp(arg, "rigtbd") == 0 || strcasecmp(arg, "tbd") == 0) {
-        next = RigType::RigTBD;
+    } else if (strcasecmp(arg, "g90") == 0 || strcasecmp(arg, "xiegu") == 0) {
+        next = RigType::G90;
     } else {
-        console_printf("Invalid rig '%s'. Use: rig [K3|RigTBD]\n", arg);
+        console_printf("Invalid rig '%s'. Use: rig [K3|G90]\n", arg);
         return;
     }
     const esp_err_t save_err = save_nvs_u8(kWifiNvsRigKey, static_cast<uint8_t>(next));
@@ -2466,7 +2467,7 @@ static void print_console_help()
         "  tci port <1-65535|default>  Set/save TCI server port and restart server\n"
         "  tci disconnect              Disconnect the active TCI client immediately\n"
         "  proto [tci|icom|both]       Show or switch network protocol (current: %s)\n"
-        "  rig [K3|RigTBD]             Show or switch rig CAT profile (current: %s)\n"
+        "  rig [K3|G90]                Show or switch rig CAT profile (current: %s)\n"
         "  icom                        Show Icom LAN (IC-705) server status\n"
         "  icom auth                   Set/save Icom LAN username/password (USB serial only)\n"
         "  wifi                        Show AP SSID, BSSID, channel, RSSI, IP, TX power\n"
@@ -2975,8 +2976,8 @@ static void network_task(void *)
     if (load_nvs_u8(kWifiNvsProtoKey, saved_proto) && saved_proto <= static_cast<uint8_t>(ProtocolMode::Icom)) {
         active_protocol.store(saved_proto);
     }
-    uint8_t saved_rig = static_cast<uint8_t>(RigType::K3);
-    if (load_nvs_u8(kWifiNvsRigKey, saved_rig) && saved_rig <= static_cast<uint8_t>(RigType::RigTBD)) {
+    uint8_t saved_rig = static_cast<uint8_t>(RigType::G90);
+    if (load_nvs_u8(kWifiNvsRigKey, saved_rig) && saved_rig <= static_cast<uint8_t>(RigType::G90)) {
         active_rig.store(saved_rig);
     }
     icom_lan_set_enabled(digibridge_protocol_mode() != ProtocolMode::Tci);
