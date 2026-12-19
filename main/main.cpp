@@ -9,6 +9,7 @@
 #endif
 
 #include "board_config.h"
+#include "ft991a_cat.h"
 #include "g90_civ.h"
 #include "esp_check.h"
 #include "esp_log.h"
@@ -20,6 +21,7 @@
 #include "usb/usb_host.h"
 #include "usb/vcp.hpp"
 #include "usb/vcp_ch34x.hpp"
+#include "usb/vcp_cp210x.hpp"
 
 #if CONFIG_DIGIBRIDGE_TCI_RX
 #include "icom_lan.h"
@@ -127,6 +129,7 @@ esp_err_t cat_queue_control(const CatControl &control, uint32_t session)
 #endif
 
 using esp_usb::CH34x;
+using esp_usb::CP210x;
 using esp_usb::VCP;
 
 static const char *TAG = "digibridge";
@@ -340,6 +343,7 @@ static bool on_serial_data(const uint8_t *data, size_t length, void *)
         on_g90_serial_data(data, length);
         return true;
     }
+    const bool is_ft991a = digibridge_rig_type() == RigType::FT991A;
     static char reply[64];
     static size_t used = 0;
     static bool overflow = false;
@@ -348,7 +352,11 @@ static bool on_serial_data(const uint8_t *data, size_t length, void *)
         if (c == ';') {
             reply[used] = '\0';
             if (!overflow && used >= 3) {
-                icom_lan_on_k3_reply(reply, used);
+                if (is_ft991a) {
+                    icom_lan_on_ft991a_reply(reply, used);
+                } else {
+                    icom_lan_on_k3_reply(reply, used);
+                }
             }
 #if CONFIG_DIGIBRIDGE_CAT_ISOLATION_TEST
             if (!overflow && ((used == 13 && reply[0] == 'F' && reply[1] == 'A') ||
@@ -358,7 +366,8 @@ static bool on_serial_data(const uint8_t *data, size_t length, void *)
                 ESP_LOGI(TAG, "CAT isolation reply: %s;", reply);
             }
 #endif
-            if (!overflow && used == 13 && reply[0] == 'F' && reply[1] == 'A') {
+            if (!overflow && ((used == 13 && !is_ft991a) || (used == 11 && is_ft991a)) &&
+                reply[0] == 'F' && reply[1] == 'A') {
                 uint64_t hz = 0;
                 bool valid = true;
                 for (size_t j = 2; j < used; ++j) {
@@ -375,7 +384,30 @@ static bool on_serial_data(const uint8_t *data, size_t length, void *)
                 }
             }
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
-            else if (!overflow && used == 3 && reply[0] == 'M' && reply[1] == 'D') {
+            else if (!overflow && is_ft991a && used == 4 && reply[0] == 'M' &&
+                     reply[1] == 'D' && reply[2] == '0') {
+                const unsigned mode = ft991a::cat_to_k3_mode(reply[3]);
+                if (mode != 0) {
+                    radio_mode.store(mode);
+                    data_mode.store(0);
+                    last_mode_reply.store(xTaskGetTickCount());
+                    tci_rx_mode(mode, 0);
+                } else {
+                    ESP_LOGW(TAG, "Unsupported FT-991A mode reply %c", reply[3]);
+                }
+            } else if (!overflow && is_ft991a && used == 3 && reply[0] == 'T' &&
+                       reply[1] == 'X' && reply[2] >= '0' && reply[2] <= '2') {
+                const bool tx = reply[2] != '0';
+                last_ptt_reply.store(xTaskGetTickCount());
+                if (tx) {
+                    awaiting_tx_reply.store(false);
+                }
+                if (!tx && rx_query_sent.exchange(false) &&
+                    rx_query_epoch.load() == cancel_epoch.load()) {
+                    stop_tx.store(false);
+                }
+                tci_rx_ptt(tx);
+            } else if (!overflow && used == 3 && reply[0] == 'M' && reply[1] == 'D') {
                 const unsigned mode = static_cast<unsigned>(reply[2] - '0');
                 if (k3_mode_name(mode, data_mode.load())) {
                     radio_mode.store(mode);
@@ -400,7 +432,7 @@ static bool on_serial_data(const uint8_t *data, size_t length, void *)
                 }
                 tci_rx_ptt(reply[2] == '1');
             } else if (!overflow && used == 1 && reply[0] == '?') {
-                ESP_LOGE(TAG, "K3 rejected a CAT command");
+                ESP_LOGE(TAG, "Radio rejected a CAT command (?;)");
                 tci_stop_tx();
             }
 #endif
@@ -540,6 +572,7 @@ extern "C" void app_main()
     ESP_ERROR_CHECK(start_audio_capture_diagnostic());
 #endif
     VCP::register_driver<CH34x>();
+    VCP::register_driver<CP210x>();
     if (xTaskCreate(usb_events, "usb_events", 4096, nullptr, 10, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Could not create USB host event task");
         return;
@@ -553,23 +586,29 @@ extern "C" void app_main()
     config.data_cb = on_serial_data;
 
     for (;;) {
-        ESP_LOGI(TAG, "Waiting for DE-19 CH34x 1a86:7523");
-        std::unique_ptr<CdcAcmDevice> serial(VCP::open(0x1a86, 0x7523, &config));
+#if CONFIG_DIGIBRIDGE_TCI_RX
+        const RigType open_rig = digibridge_rig_type();
+#else
+        const RigType open_rig = RigType::G90;
+#endif
+        // G90: DE-19 CH34x. FT-991A: built-in CP2105. K3: DigiRig CP2102.
+        const uint16_t open_vid = open_rig == RigType::G90 ? 0x1a86 : 0x10c4;
+        const uint16_t open_pid = open_rig == RigType::G90 ? 0x7523
+                                  : open_rig == RigType::FT991A ? 0xea70 : 0xea60;
+        ESP_LOGI(TAG, "Waiting for %s serial %04x:%04x", digibridge_rig_name(open_rig),
+                 open_vid, open_pid);
+        std::unique_ptr<CdcAcmDevice> serial(VCP::open(open_vid, open_pid, &config));
         if (!serial) {
-            ESP_LOGW(TAG, "DE-19 CH34x not opened; retrying");
+            ESP_LOGW(TAG, "%s serial not opened; retrying", digibridge_rig_name(open_rig));
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
-        ESP_LOGI(TAG, "DE-19 CH34x opened");
+        ESP_LOGI(TAG, "%s serial opened", digibridge_rig_name(open_rig));
 #if CONFIG_DIGIBRIDGE_K3_CAT_TEST || CONFIG_DIGIBRIDGE_TCI_RX
         cdc_acm_line_coding_t line_coding = {};
-#if CONFIG_DIGIBRIDGE_TCI_RX
-        const bool g90_rig = digibridge_rig_type() == RigType::G90;
-#else
-        const bool g90_rig = true;
-#endif
-        line_coding.dwDTERate = g90_rig ? 19200 : 38400;
-        line_coding.bCharFormat = g90_rig ? 2 : 0;  // G90: 2 stop bits; K3: 1
+        // G90 19200 8N2; FT-991A 38400 8N2; K3 38400 8N1.
+        line_coding.dwDTERate = open_rig == RigType::G90 ? 19200 : 38400;
+        line_coding.bCharFormat = open_rig == RigType::K3 ? 0 : 2;
         line_coding.bParityType = 0;
         line_coding.bDataBits = 8;
         esp_err_t err = serial->line_coding_set(&line_coding);
@@ -629,9 +668,20 @@ extern "C" void app_main()
                 tci_tx_watchdog();
                 const RigType cur_rig = digibridge_rig_type();
                 const bool is_g90 = cur_rig == RigType::G90;
+                const bool is_ft991a = cur_rig == RigType::FT991A;
                 if (cur_rig != last_rig) {
+                    const RigType prev_rig = last_rig;
                     last_rig = cur_rig;
                     ESP_LOGI(TAG, "Rig profile switched to '%s'", digibridge_rig_name(cur_rig));
+                    if (prev_rig == RigType::FT991A) {
+                        const char *rx = "TX0;";
+                        serial->tx_blocking(reinterpret_cast<uint8_t *>(const_cast<char *>(rx)), 4, 200);
+                    }
+                    if (cur_rig != open_rig) {
+                        // Different USB serial device: close and reopen.
+                        tci_stop_tx();
+                        break;
+                    }
                     // Safe state first: drop modem-line PTT, clear queued work
                     // and stale status, then match the new rig's line coding.
                     serial->set_control_line_state(false, false);
@@ -654,7 +704,7 @@ extern "C" void app_main()
                     tci_rx_frequency(0);
                     cdc_acm_line_coding_t coding = {};
                     coding.dwDTERate = is_g90 ? 19200 : 38400;
-                    coding.bCharFormat = is_g90 ? 2 : 0;
+                    coding.bCharFormat = cur_rig == RigType::K3 ? 0 : 2;
                     coding.bParityType = 0;
                     coding.bDataBits = 8;
                     const esp_err_t coding_err = serial->line_coding_set(&coding);
@@ -708,6 +758,8 @@ extern "C" void app_main()
                         civ_seq.push_action(CivStep::Action::RtsOff);
                         const uint8_t ptt_read[] = {0x1C, 0x00};
                         civ_seq.push_frame(ptt_read, sizeof(ptt_read));
+                    } else if (is_ft991a) {
+                        std::strcpy(sequence, "TX0;TX;");
                     } else {
                         std::strcpy(sequence, "RX;TQ;");
                     }
@@ -737,6 +789,8 @@ extern "C" void app_main()
                                 civ_seq.push_frame(body, sizeof(body));
                                 const uint8_t read[] = {0x03};
                                 civ_seq.push_frame(read, sizeof(read));
+                            } else if (is_ft991a) {
+                                std::snprintf(sequence, sizeof(sequence), "FA%09" PRIu32 ";FA;", pf.hz);
                             } else {
                                 std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;", pf.hz);
                             }
@@ -763,6 +817,9 @@ extern "C" void app_main()
                                     civ_seq.push_frame(ptt_read, sizeof(ptt_read));
                                     ESP_LOGW(TAG, "Modem-line PTT %s requested",
                                              raw_cmd.kind == RawCatKind::PttOn ? "ON" : "OFF");
+                                } else if (is_ft991a) {
+                                    std::strcpy(sequence, raw_cmd.kind == RawCatKind::PttOn
+                                                               ? "TX1;TX;" : "TX0;TX;");
                                 } else {
                                     std::strcpy(sequence, raw_cmd.kind == RawCatKind::PttOn
                                                                ? "TX;TQ;" : "RX;TQ;");
@@ -780,6 +837,39 @@ extern "C" void app_main()
                                 } else {
                                     ESP_LOGW(TAG, "K3 text CAT '%s' not supported on G90; dropped",
                                              raw_cmd.text);
+                                }
+                            } else if (is_ft991a) {
+                                // Translate K3-dialect raw commands from the
+                                // Icom LAN / TCI modules into Yaesu CAT.
+                                const char *t = raw_cmd.text;
+                                unsigned v = 0;
+                                if (std::sscanf(t, "FA%u;", &v) == 1 && v != 0) {
+                                    std::snprintf(sequence, sizeof(sequence), "FA%09u;FA;", v);
+                                } else if (std::sscanf(t, "FB%u;", &v) == 1 && v != 0) {
+                                    std::snprintf(sequence, sizeof(sequence), "FB%09u;FB;", v);
+                                } else if (std::sscanf(t, "MD%u;", &v) == 1 &&
+                                           ft991a::k3_mode_to_cat(v) != '\0') {
+                                    std::snprintf(sequence, sizeof(sequence), "MD0%c;MD0;",
+                                                  ft991a::k3_mode_to_cat(v));
+                                } else if (std::strcmp(t, "FT1;FT;") == 0) {
+                                    std::strcpy(sequence, "FT3;FT;");  // TX on VFO B = split
+                                } else if (std::strcmp(t, "FT0;FT;") == 0) {
+                                    std::strcpy(sequence, "FT2;FT;");  // TX on VFO A
+                                } else if (std::sscanf(t, "PC%u;", &v) == 1) {
+                                    std::snprintf(sequence, sizeof(sequence), "PC%03u;PC;",
+                                                  v > 100 ? 100 : v);
+                                } else if (std::sscanf(t, "RG%u;", &v) == 1) {
+                                    std::snprintf(sequence, sizeof(sequence), "RG0%03u;RG0;",
+                                                  v > 255 ? 255 : v);
+                                } else if (std::strcmp(t, "RA01;RA;") == 0 ||
+                                           std::strcmp(t, "RA00;RA;") == 0) {
+                                    std::snprintf(sequence, sizeof(sequence), "%s", t);
+                                } else if (std::strcmp(t, "PA1;PA;") == 0) {
+                                    std::strcpy(sequence, "PA01;PA;");
+                                } else if (std::strcmp(t, "PA0;PA;") == 0) {
+                                    std::strcpy(sequence, "PA00;PA;");
+                                } else {
+                                    ESP_LOGW(TAG, "K3 text CAT '%s' not supported on FT-991A; dropped", t);
                                 }
                             } else {
                                 std::snprintf(sequence, sizeof(sequence), "%s", raw_cmd.text);
@@ -801,6 +891,9 @@ extern "C" void app_main()
                                     civ_seq.push_frame(body, sizeof(body));
                                     const uint8_t read[] = {0x03};
                                     civ_seq.push_frame(read, sizeof(read));
+                                } else if (is_ft991a) {
+                                    std::snprintf(sequence, sizeof(sequence), "FA%09" PRIu32 ";FA;",
+                                                  request.control.value);
                                 } else {
                                     std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;",
                                                   request.control.value);
@@ -825,6 +918,14 @@ extern "C" void app_main()
                                         ESP_LOGW(TAG, "Unsupported mode request %" PRIu32,
                                                  request.control.value);
                                     }
+                                } else if (is_ft991a) {
+                                    const char code = ft991a::k3_mode_to_cat(request.control.value);
+                                    if (code != '\0') {
+                                        std::snprintf(sequence, sizeof(sequence), "MD0%c;MD0;", code);
+                                    } else {
+                                        ESP_LOGW(TAG, "Unsupported mode request %" PRIu32,
+                                                 request.control.value);
+                                    }
                                 } else {
                                     std::snprintf(sequence, sizeof(sequence), "MD%" PRIu32 ";%sMD;DT;",
                                                   request.control.value,
@@ -841,6 +942,9 @@ extern "C" void app_main()
                                     const uint8_t ptt_read[] = {0x1C, 0x00};
                                     civ_seq.push_frame(ptt_read, sizeof(ptt_read));
                                     ESP_LOGW(TAG, "TCI requested G90 PTT ON (RTS)");
+                                } else if (is_ft991a) {
+                                    std::strcpy(sequence, "TX1;TX;");
+                                    ESP_LOGW(TAG, "TCI requested FT-991A PTT ON (CAT)");
                                 } else {
                                     std::strcpy(sequence, "TX;TQ;");
                                     ESP_LOGW(TAG, "TCI requested K3 PTT ON");
@@ -855,6 +959,8 @@ extern "C" void app_main()
                                 civ_seq.push_frame(freq, sizeof(freq));
                                 civ_seq.push_frame(mode, sizeof(mode));
                                 civ_seq.push_frame(ptt, sizeof(ptt));
+                            } else if (is_ft991a) {
+                                std::strcpy(sequence, "FA;MD0;TX;");
                             } else {
                                 std::strcpy(sequence, "FA;MD;DT;TQ;");
                             }
@@ -872,6 +978,8 @@ extern "C" void app_main()
                     if (is_g90) {
                         const uint8_t ptt_read[] = {0x1C, 0x00};
                         civ_seq.push_frame(ptt_read, sizeof(ptt_read));
+                    } else if (is_ft991a) {
+                        std::strcpy(sequence, "TX;");
                     } else {
                         std::strcpy(sequence, "TQ;");
                     }
@@ -899,6 +1007,18 @@ extern "C" void app_main()
                                 civ_seq.push_frame(split, sizeof(split));
                             }
                         }
+#endif
+                    } else if (is_ft991a) {
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+                        if (icom_lan_client_active()) {
+                            std::strcpy(sequence, (poll_count & 1u) == 0
+                                                      ? "FA;MD0;TX;PC;"
+                                                      : "FA;MD0;TX;FT;RG0;");
+                        } else {
+                            std::strcpy(sequence, "FA;MD0;TX;");
+                        }
+#else
+                        std::strcpy(sequence, "FA;MD0;");
 #endif
                     } else {
 #if CONFIG_DIGIBRIDGE_TCI_PTT
@@ -999,6 +1119,9 @@ extern "C" void app_main()
                             const uint8_t ptt_read[] = {0x1C, 0x00};
                             civ_seq.push_frame(ptt_read, sizeof(ptt_read));
                             next_command = now;
+                        } else if (is_ft991a) {
+                            std::strcpy(command, "TX0;");
+                            std::strcpy(sequence, "TX;");
                         } else {
                             std::strcpy(command, "RX;");
                             std::strcpy(sequence, "TQ;");
@@ -1006,12 +1129,17 @@ extern "C" void app_main()
                         sequence_session = 0;
                         receive_sequence = true;
                     }
-                    if (receive_sequence && std::strcmp(command, "TQ;") == 0) {
+                    if (receive_sequence && (std::strcmp(command, "TQ;") == 0 ||
+                                             std::strcmp(command, "TX;") == 0)) {
                         rx_query_epoch.store(serviced_cancel);
                         rx_query_sent.store(true);
                         receive_sequence = false;
                     }
-                    if (std::strcmp(command, "TX;") == 0) {
+                    if (std::strcmp(command, "TX;") == 0 && !is_ft991a) {
+                        tx_requested_at.store(now);
+                        awaiting_tx_reply.store(true);
+                    }
+                    if (std::strcmp(command, "TX1;") == 0) {
                         tx_requested_at.store(now);
                         awaiting_tx_reply.store(true);
                     }
@@ -1027,7 +1155,8 @@ extern "C" void app_main()
 #endif
                     }
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
-                    else if (std::strcmp(command, "RX;") == 0 || std::strcmp(command, "TX;") == 0) {
+                    else if (std::strcmp(command, "RX;") == 0 || std::strcmp(command, "TX;") == 0 ||
+                             std::strcmp(command, "TX1;") == 0 || std::strcmp(command, "TX0;") == 0) {
                         ESP_LOGW(TAG, "CAT PTT command sent: %s", command);
                     }
 #endif

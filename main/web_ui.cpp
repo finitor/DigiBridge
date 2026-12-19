@@ -278,6 +278,7 @@ button.warn{background:#fff0f0;border-color:#c66;color:#900}
         <select id="rigSel">
           <option value="K3">Elecraft K3</option>
           <option value="G90">Xiegu G90 (DE-19)</option>
+          <option value="FT991A">Yaesu FT-991A (built-in USB)</option>
         </select>
       </label>
       <button type="button" onclick="run('rig '+rigSel.value)">Apply</button>

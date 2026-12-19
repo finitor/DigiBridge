@@ -4,6 +4,7 @@
 
 #include "icom_lan.h"
 #include "audio_capture.h"
+#include "ft991a_cat.h"
 #include "g90_civ.h"
 #include "tci_rx.h"
 
@@ -1260,7 +1261,7 @@ void icom_lan_stop_tx() {
     if (icom_ptt_requested.exchange(false)) {
         icom_tx_gen.fetch_add(1);
         audio_tx_flush();
-        if (digibridge_rig_type() == RigType::G90) {
+        if (digibridge_rig_type() != RigType::K3) {
             cat_queue_ptt(false);
         } else {
             cat_queue_raw("RX;TQ;");
@@ -1316,6 +1317,36 @@ void icom_lan_on_civ_reply(const uint8_t *frame, size_t len) {
             break;
         default:
             break;
+    }
+}
+
+void icom_lan_on_ft991a_reply(const char *reply, size_t len) {
+    // FT-991A answer without ';': FA<9d>, MD0<c>, TX<d>, FT<d>, PC<3d>.
+    if (!reply || len < 3) return;
+    auto parse_uint = [](const char *s, size_t n, uint32_t &out) -> bool {
+        uint32_t v = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (s[i] < '0' || s[i] > '9') return false;
+            v = v * 10 + static_cast<uint32_t>(s[i] - '0');
+        }
+        out = v;
+        return true;
+    };
+    uint32_t val = 0;
+    if (len == 11 && reply[0] == 'F' && reply[1] == 'A' && parse_uint(reply + 2, 9, val)) {
+        k3.freq_hz.store(val);
+    } else if (len == 4 && reply[0] == 'M' && reply[1] == 'D' && reply[2] == '0') {
+        const unsigned md = ft991a::cat_to_k3_mode(reply[3]);
+        if (md) k3.mode.store(static_cast<uint8_t>(md));
+    } else if (len == 3 && reply[0] == 'T' && reply[1] == 'X' &&
+               (reply[2] == '0' || reply[2] == '1' || reply[2] == '2')) {
+        k3.tx_on.store(reply[2] != '0');
+    } else if (len == 3 && reply[0] == 'F' && reply[1] == 'T' &&
+               (reply[2] == '0' || reply[2] == '1')) {
+        k3.split.store(reply[2] == '1' ? 1 : 0);
+    } else if (len == 5 && reply[0] == 'P' && reply[1] == 'C' && parse_uint(reply + 2, 3, val)) {
+        k3.rf_power.store(static_cast<uint8_t>(val > 100 ? 100 : val));
+        k3.power_civ.store(static_cast<uint16_t>((val * 255u) / 100u));
     }
 }
 

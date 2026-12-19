@@ -190,6 +190,8 @@ const char *digibridge_rig_name(RigType rig)
         return "K3";
     case RigType::G90:
         return "G90";
+    case RigType::FT991A:
+        return "FT991A";
     }
     return "K3";
 }
@@ -2056,7 +2058,7 @@ static void handle_rig_cmd(const char *arg)
         ++arg;
     }
     if (*arg == '\0') {
-        console_printf("Rig profile: %s (options: K3 | G90).\n",
+        console_printf("Rig profile: %s (options: K3 | G90 | FT991A).\n",
                        digibridge_rig_name(digibridge_rig_type()));
         return;
     }
@@ -2065,8 +2067,11 @@ static void handle_rig_cmd(const char *arg)
         next = RigType::K3;
     } else if (strcasecmp(arg, "g90") == 0 || strcasecmp(arg, "xiegu") == 0) {
         next = RigType::G90;
+    } else if (strcasecmp(arg, "ft991a") == 0 || strcasecmp(arg, "991a") == 0 ||
+               strcasecmp(arg, "yaesu") == 0) {
+        next = RigType::FT991A;
     } else {
-        console_printf("Invalid rig '%s'. Use: rig [K3|G90]\n", arg);
+        console_printf("Invalid rig '%s'. Use: rig [K3|G90|FT991A]\n", arg);
         return;
     }
     const esp_err_t save_err = save_nvs_u8(kWifiNvsRigKey, static_cast<uint8_t>(next));
@@ -2467,7 +2472,7 @@ static void print_console_help()
         "  tci port <1-65535|default>  Set/save TCI server port and restart server\n"
         "  tci disconnect              Disconnect the active TCI client immediately\n"
         "  proto [tci|icom|both]       Show or switch network protocol (current: %s)\n"
-        "  rig [K3|G90]                Show or switch rig CAT profile (current: %s)\n"
+        "  rig [K3|G90|FT991A]         Show or switch rig CAT profile (current: %s)\n"
         "  icom                        Show Icom LAN (IC-705) server status\n"
         "  icom auth                   Set/save Icom LAN username/password (USB serial only)\n"
         "  wifi                        Show AP SSID, BSSID, channel, RSSI, IP, TX power\n"
@@ -2977,7 +2982,7 @@ static void network_task(void *)
         active_protocol.store(saved_proto);
     }
     uint8_t saved_rig = static_cast<uint8_t>(RigType::G90);
-    if (load_nvs_u8(kWifiNvsRigKey, saved_rig) && saved_rig <= static_cast<uint8_t>(RigType::G90)) {
+    if (load_nvs_u8(kWifiNvsRigKey, saved_rig) && saved_rig <= static_cast<uint8_t>(RigType::FT991A)) {
         active_rig.store(saved_rig);
     }
     icom_lan_set_enabled(digibridge_protocol_mode() != ProtocolMode::Tci);

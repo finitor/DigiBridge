@@ -20,6 +20,8 @@ void icom_lan_stop_tx();
 void icom_lan_on_k3_reply(const char *reply, size_t len);
 // Feed a G90 CI-V reply frame (FE FE E0 70 ... FD) into the cached state.
 void icom_lan_on_civ_reply(const uint8_t *frame, size_t len);
+// Feed an FT-991A CAT reply (without ';') into the cached state.
+void icom_lan_on_ft991a_reply(const char *reply, size_t len);
 void icom_lan_status(char *out, size_t out_size);
 esp_err_t icom_lan_set_credentials(const char *user, const char *pass);
 void icom_lan_get_username(char *out, size_t out_size);
@@ -38,6 +40,7 @@ inline uint32_t icom_lan_tx_generation() { return 0; }
 inline void icom_lan_stop_tx() {}
 inline void icom_lan_on_k3_reply(const char *, size_t) {}
 inline void icom_lan_on_civ_reply(const uint8_t *, size_t) {}
+inline void icom_lan_on_ft991a_reply(const char *, size_t) {}
 inline void icom_lan_status(char *out, size_t out_size) {
     if (out && out_size) out[0] = '\0';
 }

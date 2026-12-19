@@ -28,7 +28,8 @@ void cat_cancel_tx();
 
 enum class RigType : uint8_t {
     K3 = 0,
-    G90 = 1,  // Xiegu G90 via DE-19 (was RigTBD placeholder)
+    G90 = 1,     // Xiegu G90 via DE-19 (was RigTBD placeholder)
+    FT991A = 2,  // Yaesu FT-991A via its built-in USB (CP2105 + PCM2903B)
 };
 
 enum class ProtocolMode : uint8_t {

@@ -460,7 +460,10 @@ static esp_err_t open_audio(const AudioEvent &event, unsigned channels,
     uac_host_dev_info_t info = {};
     uac_host_dev_alt_param_t format = {};
     err = uac_host_get_device_info(*device, &info);
-    if (err == ESP_OK && (info.VID != 0x0d8c || (info.PID != 0x013c && info.PID != 0x0012))) {
+    // DE-19/DigiRig C-Media codecs, or the FT-991A's TI PCM2903B.
+    const bool known_codec = (info.VID == 0x0d8c && (info.PID == 0x013c || info.PID == 0x0012)) ||
+                             (info.VID == 0x08bb && info.PID == 0x29b3);
+    if (err == ESP_OK && !known_codec) {
         ESP_LOGW(TAG, "Ignoring unrelated audio device %04x:%04x", info.VID, info.PID);
         err = ESP_ERR_NOT_SUPPORTED;
     }
