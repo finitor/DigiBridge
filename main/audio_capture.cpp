@@ -532,6 +532,32 @@ static esp_err_t open_audio(const AudioEvent &event, unsigned channels,
         }
     }
 #endif
+    if (err == ESP_OK && channels == 1) {
+        int16_t volume_db = 0;
+        const esp_err_t volume_err = uac_host_device_get_volume_db(*device, &volume_db);
+        bool muted = false;
+        const esp_err_t mute_err = uac_host_device_get_mute(*device, &muted);
+        ESP_LOGI(TAG, "USB codec RX volume: iface=%u current=%.4f dB raw=%d err=%s mute=%s mute_err=%s",
+                 event.interface_number, volume_db / 256.0, volume_db,
+                 esp_err_to_name(volume_err), muted ? "true" : "false",
+                 esp_err_to_name(mute_err));
+        if (mute_err == ESP_OK && muted) {
+            ESP_LOGI(TAG, "USB codec RX unmute: %s",
+                     esp_err_to_name(uac_host_device_set_mute(*device, false)));
+        }
+        bool agc = false;
+        const esp_err_t agc_err = uac_host_device_get_agc(*device, 10, &agc);
+        ESP_LOGI(TAG, "USB codec RX AGC FU10: %s err=%s", agc ? "on" : "off",
+                 esp_err_to_name(agc_err));
+        if (agc_err == ESP_OK && !agc) {
+            ESP_LOGI(TAG, "USB codec RX AGC on: %s",
+                     esp_err_to_name(uac_host_device_set_agc(*device, 10, true)));
+        }
+        int16_t vol_min = 0, vol_max = 0, vol_res = 0;
+        const esp_err_t range_err = uac_host_device_get_volume_range_db(*device, &vol_min, &vol_max, &vol_res);
+        ESP_LOGI(TAG, "USB codec RX volume range: min=%.2f max=%.2f res=%.4f dB err=%s",
+                 vol_min / 256.0, vol_max / 256.0, vol_res / 256.0, esp_err_to_name(range_err));
+    }
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
     if (err == ESP_OK && channels == 2) {
         err = prepare_tx_levels(*device);

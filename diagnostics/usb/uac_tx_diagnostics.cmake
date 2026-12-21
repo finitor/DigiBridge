@@ -1,6 +1,6 @@
 # Instrument a build-local copy; never modify the component-manager cache.
-idf_component_get_property(uac_dir espressif__usb_host_uac COMPONENT_DIR)
-idf_component_get_property(uac_lib espressif__usb_host_uac COMPONENT_LIB)
+idf_component_get_property(uac_dir usb_host_uac COMPONENT_DIR)
+idf_component_get_property(uac_lib usb_host_uac COMPONENT_LIB)
 set(uac_source "${uac_dir}/uac_host.c")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${uac_source}")
 file(READ "${uac_source}" uac_code)

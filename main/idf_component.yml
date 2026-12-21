@@ -6,4 +6,6 @@ dependencies:
   espressif/usb_host_ch34x_vcp: "^2"
   espressif/usb_host_cp210x_vcp: "^2"
   espressif/usb_host_vcp: "^1"
-  espressif/usb_host_uac: "1.5.1"
+  espressif/usb_host_uac:
+    version: "1.5.1"
+    override_path: "../components/usb_host_uac"
