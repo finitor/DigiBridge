@@ -289,16 +289,14 @@ static void on_g90_frame(const uint8_t *frame, size_t length)
             tci_rx_mode(mode, 0);
         }
     } else if (cmd == 0x1C && payload_len >= 2 && payload[0] == 0x00) {
-        const bool tx = payload[1] != 0;
+        // G90 quirk (verified Dec 20, 2026): 1C 00 always replies 00 00,
+        // even while RTS-keyed. It is not a PTT status read on this radio.
+        // RTS assertion is the confirmation; see RtsOn/RtsOff dispatch.
         last_ptt_reply.store(xTaskGetTickCount());
-        if (tx) {
-            awaiting_tx_reply.store(false);
-        }
-        if (!tx && rx_query_sent.exchange(false) &&
+        if (rx_query_sent.exchange(false) &&
             rx_query_epoch.load() == cancel_epoch.load()) {
             stop_tx.store(false);
         }
-        tci_rx_ptt(tx);
     } else if (cmd == 0xFA) {
         ESP_LOGE(TAG, "G90 rejected a CI-V command (NG)");
         tci_stop_tx();
@@ -1065,6 +1063,14 @@ extern "C" void app_main()
                             tci_stop_tx();
                         } else {
                             ESP_LOGW(TAG, "RTS PTT asserted (DTR off)");
+                            // G90 1C read never reports TX; RTS assert is
+                            // the confirmation for TCI and Icom cache.
+                            awaiting_tx_reply.store(false);
+                            last_ptt_reply.store(now);
+                            const uint8_t fake[] = {0xFE, 0xFE, g90::kController,
+                                                    g90::kAddress, 0x1C, 0x00, 0x01, 0xFD};
+                            icom_lan_on_civ_reply(fake, sizeof(fake));
+                            tci_rx_ptt(true);
                         }
                     } else if (step.action == CivStep::Action::RtsOff) {
                         const esp_err_t rts_err = serial->set_control_line_state(false, false);
@@ -1072,6 +1078,10 @@ extern "C" void app_main()
                             ESP_LOGE(TAG, "Cannot drop RTS PTT: %s", esp_err_to_name(rts_err));
                         } else {
                             ESP_LOGW(TAG, "RTS PTT dropped");
+                            const uint8_t fake[] = {0xFE, 0xFE, g90::kController,
+                                                    g90::kAddress, 0x1C, 0x00, 0x00, 0xFD};
+                            icom_lan_on_civ_reply(fake, sizeof(fake));
+                            tci_rx_ptt(false);
                         }
                     } else if (step.frame_len) {
                         if (receive_sequence && step.frame_len >= 6 &&
