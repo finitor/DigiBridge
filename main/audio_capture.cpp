@@ -79,9 +79,14 @@ static esp_err_t load_audio_levels()
     if (err != ESP_OK) {
         return err;
     }
-    uint8_t value = 0;
-    err = nvs_get_u8(storage, "rx", &value);
-    if (err == ESP_OK && value <= 100) {
+    uint16_t value = 0;
+    err = nvs_get_u16(storage, "rx", &value);
+    if (err == ESP_ERR_NVS_TYPE_MISMATCH) {  // legacy u8 record
+        uint8_t legacy = 0;
+        err = nvs_get_u8(storage, "rx", &legacy);
+        value = legacy;
+    }
+    if (err == ESP_OK && value <= 800) {
         rx_level.store(value);
         ESP_LOGI(TAG, "Restored RX software level: %u%%", value);
     } else if (err != ESP_ERR_NVS_NOT_FOUND) {
@@ -110,7 +115,9 @@ static esp_err_t load_audio_levels()
         return err;
     }
     // Preserve settings from the first percentage-only prototype.
-    err = nvs_get_u8(storage, "tx", &value);
+    uint8_t tx_value = 0;
+    err = nvs_get_u8(storage, "tx", &tx_value);
+    value = tx_value;
     if (err == ESP_OK && value <= 100) {
         saved_tx_level = value;
     } else if (err != ESP_ERR_NVS_NOT_FOUND) {
@@ -130,7 +137,7 @@ static esp_err_t save_audio_level(const char *key, unsigned percent)
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_set_u8(storage, key, static_cast<uint8_t>(percent));
+    err = nvs_set_u16(storage, key, static_cast<uint16_t>(percent));
     if (err == ESP_OK) {
         err = nvs_commit(storage);
     }
@@ -304,7 +311,7 @@ esp_err_t audio_level_control(const AudioLevelCommand &command, AudioLevelState 
             ESP_LOGW(TAG, "Audio level changes rejected during TX");
             return ESP_ERR_INVALID_STATE;
         }
-        if (command.percent > 100) {
+        if (command.percent > (command.action == AudioLevelAction::Rx ? 800u : 100u)) {
             return ESP_ERR_INVALID_ARG;
         }
         if (command.action == AudioLevelAction::Rx) {

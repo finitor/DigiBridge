@@ -2482,7 +2482,7 @@ static void print_console_help()
         "  wifi txpower <2-20|auto>    Pin/save TX power (dBm) or enable auto backoff\n"
         "  wifi clear                  Erase saved Wi-Fi SSID/password from NVS\n"
         "  audio                       Show RX software level and TX USB codec state\n"
-        "  audio rx <0-100>            Set/save RX software attenuation (0 mute, 100 full)\n"
+        "  audio rx <0-800>            Set/save RX software gain (0 mute, 100 unity, >100 boost)\n"
         "  audio tx <0-100>            Set/save TX USB codec volume (0 mute, 1-100 range)\n"
         "  web                         Show Web UI login status\n"
         "  web auth                    Set or reset Web UI username/password (USB serial only)\n"

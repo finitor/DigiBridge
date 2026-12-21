@@ -56,7 +56,9 @@ inline bool parse_audio_level_command(const char *text, AudioLevelCommand &comma
     unsigned percent = 0;
     while (*text >= '0' && *text <= '9') {
         percent = percent * 10 + static_cast<unsigned>(*text++ - '0');
-        if (percent > 100) {
+        // RX is a software gain and may boost past 100% (DE-19 capture is
+        // quiet even with G90 AUX OUT maxed); TX maps to USB volume 0-100.
+        if (percent > (action == AudioLevelAction::Rx ? 800u : 100u)) {
             return false;
         }
     }
