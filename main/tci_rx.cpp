@@ -529,6 +529,36 @@ static void get_client_peer(char *out, size_t out_size)
     portEXIT_CRITICAL(&client_peer_mux);
 }
 
+// Identifies one client connection; unlike an fd or a server session slot, it
+// is never reused.
+static std::atomic<uint32_t> connection_id{0};
+
+// Ends a client session, on the HTTP server task only. The server sees the
+// socket end and calls close_client(). Do not use httpd_sess_trigger_close():
+// it queues a pointer to the session slot, and when the server frees the slot
+// first, the late close hits whichever client reconnected into it.
+static void end_client(int fd)
+{
+    if (shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN) {
+        ESP_LOGW(TAG, "Cannot shut down TCI socket %d: errno=%d", fd, errno);
+    }
+}
+
+static void end_client_work(void *arg)
+{
+    const int fd = client_fd.load();
+    if (fd >= 0 && connection_id.load() == reinterpret_cast<uintptr_t>(arg)) {
+        end_client(fd);
+    }
+}
+
+// Ends the current client's session from any other task.
+static esp_err_t request_end_client()
+{
+    return httpd_queue_work(server.load(), end_client_work,
+                            reinterpret_cast<void *>(static_cast<uintptr_t>(connection_id.load())));
+}
+
 static void close_client(httpd_handle_t handle, int fd)
 {
     if (fd == client_fd.load()) {
@@ -590,7 +620,7 @@ static void send_audio_work(void *)
             interval_sends.fetch_add(1);
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "TCI audio send failed: %s", esp_err_to_name(err));
-                httpd_sess_trigger_close(handle, packet.fd);
+                end_client(packet.fd);
                 send_failed = true;
             } else {
                 interval_sent.fetch_add(packet.length / 2);
@@ -705,7 +735,7 @@ static void send_frequency_work(void *)
     if (fd >= 0) {
         if (hz == 0) {
             ESP_LOGW(TAG, "CAT disconnected; closing TCI client");
-            httpd_sess_trigger_close(handle, fd);
+            end_client(fd);
         } else {
             char text[160];
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
@@ -732,7 +762,7 @@ static void send_frequency_work(void *)
             const esp_err_t err = send_text(handle, fd, text);
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "TCI frequency send failed: %s", esp_err_to_name(err));
-                httpd_sess_trigger_close(handle, fd);
+                end_client(fd);
             }
         }
     }
@@ -925,7 +955,7 @@ static esp_err_t send_chrono_request(const ChronoRequest &request, bool receive_
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Cannot announce confirmed TX before chrono: %s", esp_err_to_name(err));
                 tci_stop_tx();
-                httpd_sess_trigger_close(server.load(), request.fd);
+                end_client(request.fd);
                 return err;
             }
             announced_tx_epoch = request.tx_epoch;
@@ -957,7 +987,7 @@ static esp_err_t send_chrono_request(const ChronoRequest &request, bool receive_
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "TCI chrono send failed: %s", esp_err_to_name(err));
                 tci_stop_tx();
-                httpd_sess_trigger_close(server.load(), request.fd);
+                end_client(request.fd);
                 return err;
             }
             if (receive_assist) {
@@ -1136,10 +1166,11 @@ static esp_err_t on_handshake(httpd_req_t *req)
         return receive_err;
     }
 #endif
+    connection_id.fetch_add(1);
     client_fd.store(fd);
     set_client_peer(peer);
     if (old_fd >= 0 && old_fd != fd) {
-        httpd_sess_trigger_close(req->handle, old_fd);
+        end_client(old_fd);
     }
     wifi_tx_power_reset.store(true);
     generation.fetch_add(1);
@@ -1735,8 +1766,7 @@ static void disconnect_tci_client()
     tci_stop_tx();
     streaming.store(false);
     generation.fetch_add(1);
-    (void)shutdown(fd, SHUT_RDWR);
-    const esp_err_t err = httpd_sess_trigger_close(handle, fd);
+    const esp_err_t err = request_end_client();
     if (err != ESP_OK) {
         console_printf("Cannot disconnect TCI client %s: %s\n", peer, esp_err_to_name(err));
         return;
@@ -2878,7 +2908,7 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
         const int fd = client_fd.load();
         if (fd >= 0) {
-            httpd_sess_trigger_close(server.load(), fd);
+            (void)request_end_client();
         }
 #endif
         if (wifi_auto_reconnect.load()) {
