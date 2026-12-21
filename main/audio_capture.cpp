@@ -865,7 +865,7 @@ esp_err_t start_audio_capture_diagnostic()
         return ESP_ERR_NO_MEM;
     }
     TaskHandle_t capture_task = nullptr;
-    if (xTaskCreate(audio_task, "audio_capture", 6144, nullptr, 5, &capture_task) != pdPASS) {
+    if (xTaskCreate(audio_task, "audio_capture", 12288, nullptr, 5, &capture_task) != pdPASS) {
         vQueueDelete(events);
         return ESP_ERR_NO_MEM;
     }
@@ -893,7 +893,7 @@ esp_err_t start_audio_capture_diagnostic()
     }
 #endif
     TaskHandle_t playback_task = nullptr;
-    if (xTaskCreatePinnedToCore(output_task, "audio_output", 6144, nullptr, 7, &playback_task, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(output_task, "audio_output", 12288, nullptr, 7, &playback_task, 1) != pdPASS) {
         vTaskDelete(capture_task);
         vQueueDelete(output_events);
         vQueueDelete(events);
