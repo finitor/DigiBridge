@@ -10,21 +10,18 @@ dependencies:
       type: service
     version: 0.5.3
   espressif/usb_host_cdc_acm:
-    component_hash: adb13068187e723df8dbc2e42fcb15a765d4599a401e2e0385eff361d3fc5239
     dependencies:
     - name: idf
-      require: private
       version: '>=5.0'
     - name: espressif/usb
-      registry_url: https://components.espressif.com
-      require: public
+      public: true
       rules:
       - if: idf_version >=6.0
       - if: target not in ["linux"]
       version: ^1.0.0
     source:
-      registry_url: https://components.espressif.com/
-      type: service
+      path: /Users/tvetter/work/digibridge-de19/components/usb_host_cdc_acm
+      type: local
     targets:
     - esp32s2
     - esp32s3
@@ -108,6 +105,6 @@ direct_dependencies:
 - espressif/usb_host_uac
 - espressif/usb_host_vcp
 - idf
-manifest_hash: 1aaaea3f0d0edb28cc14d67a68077ae8592c5d23e1bf574cce86bf7003b8df57
+manifest_hash: fe0c27961883621ddbae12f2e8d467786a432edd90867a29f1e0236368d38a74
 target: esp32s3
 version: 2.0.0

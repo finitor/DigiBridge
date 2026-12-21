@@ -48,6 +48,12 @@ struct TxPacket {
 static QueueHandle_t tx_packets;
 static std::atomic<bool> output_ready{false};
 static std::atomic<bool> output_streaming{false};
+// Half-duplex USB channel swap: the S3 DWC host cannot claim hub + RX isoc
+// + TX isoc + DE-19 serial at once (HCD channels exhausted; whichever
+// claims last fails). TX opens lazily on key-up after RX yields its
+// channel, and closes on unkey so RX can reopen. Serial stays claimed.
+static std::atomic<bool> rx_yield_requested{false};
+static std::atomic<bool> rx_yielded{false};
 static std::atomic<uint32_t> output_refill_events{0};
 static uac_host_device_handle_t tx_level_device = nullptr;
 static AudioLevelState tx_level_state;
@@ -578,6 +584,25 @@ static void capture_audio(const AudioEvent &event)
             esp_timer_get_time() - start < 10000000
 #endif
         ) {
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+            if (rx_yield_requested.load()) {
+                ESP_LOGI(TAG, "RX yielding USB channel for TX audio");
+                close_audio(device);
+                device = nullptr;
+                rx_yielded.store(true);
+                while (rx_yield_requested.load()) {
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                }
+                rx_yielded.store(false);
+                err = open_audio(event, 1, events, &device);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "Cannot reopen RX audio after TX: %s", esp_err_to_name(err));
+                    break;
+                }
+                ESP_LOGI(TAG, "RX audio reopened after TX");
+                continue;
+            }
+#endif
             AudioEvent pending = {};
             if (xQueueReceive(events, &pending, 0) == pdTRUE) {
                 if (!pending.connected && pending.handle == device) {
@@ -637,15 +662,7 @@ static void output_task(void *)
             continue;
         }
         uac_host_device_handle_t device = nullptr;
-        esp_err_t err = open_audio(event, 2, output_events, &device);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Cannot prepare 48 kHz stereo output: %s", esp_err_to_name(err));
-            close_audio(device);
-            continue;
-        }
-        output_ready.store(true);
-        tci_audio_status();
-        ESP_LOGI(TAG, "TCI transmit output ready: 48000 Hz stereo PCM16");
+        esp_err_t err = ESP_OK;
         bool active = false;
         uint32_t epoch = 0;
         uint64_t total = 0;
@@ -658,6 +675,41 @@ static void output_task(void *)
         int64_t started_at = 0;
         int64_t last_network_at = 0;
         int64_t report_at = esp_timer_get_time() + 10000000;
+        // Lazy open: claiming TX at connect starves RX or serial of HCD
+        // channels. Wait for key-up, yield RX, then open (see rx_yield_*).
+        output_ready.store(true);
+        tci_audio_status();
+        ESP_LOGI(TAG, "TCI transmit output present: 48000 Hz stereo PCM16 (lazy open on TX)");
+        while (!any_tx_active()) {
+            AudioEvent pending = {};
+            if (xQueueReceive(output_events, &pending, pdMS_TO_TICKS(50)) == pdTRUE &&
+                !pending.connected) {
+                ESP_LOGE(TAG, "TCI output disconnected before TX");
+                output_ready.store(false);
+                tci_audio_status();
+                goto next_output_event;
+            }
+        }
+        rx_yield_requested.store(true);
+        for (int waited = 0; !rx_yielded.load() && waited < 3000; waited += 20) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (!rx_yielded.load()) {
+            ESP_LOGW(TAG, "RX did not yield USB channel; trying TX open anyway");
+        }
+        err = open_audio(event, 2, output_events, &device);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Cannot prepare 48 kHz stereo output: %s", esp_err_to_name(err));
+            close_audio(device);
+            rx_yield_requested.store(false);
+            // Wait for unkey, then re-arm lazy open for the next session.
+            while (any_tx_active()) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            xQueueSendToFront(output_events, &event, 0);
+            goto next_output_event;
+        }
+        ESP_LOGI(TAG, "TCI transmit output opened for TX session");
         for (;;) {
             AudioEvent pending = {};
             if (xQueueReceive(output_events, &pending, 0) == pdTRUE) {
@@ -677,12 +729,19 @@ static void output_task(void *)
                 }
                 active = false;
                 output_streaming.store(false);
+                close_audio(device);
+                device = nullptr;
+                rx_yield_requested.store(false);
+                ESP_LOGI(TAG, "TCI output closed; RX channel released");
                 ESP_LOGI(TAG, "TCI output accepted %" PRIu64 " bytes (network=%" PRIu64
                          "); underruns=%" PRIu32 " startup=%" PRIu32 " stream=%" PRIu32
                          " buffered_waits=%" PRIu32 " uac_priority=%zu",
                          total, network_total, underruns, startup_underruns,
                          underruns - startup_underruns, buffered_waits, uac_event_task_priority);
                 ESP_LOGI(TAG, "TCI output suspended; queued USB audio flushed");
+                // Re-arm lazy open for the next TX session.
+                xQueueSendToFront(output_events, &event, 0);
+                goto next_output_event;
             }
             if (!any_tx_active()) {
                 priming_at = 0;
@@ -790,6 +849,9 @@ static void output_task(void *)
         tci_stop_tx();
         tci_audio_status();
         close_audio(device);
+        rx_yield_requested.store(false);
+        next_output_event:
+        ;
     }
 }
 #elif CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST

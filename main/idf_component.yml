@@ -1,6 +1,8 @@
 dependencies:
   idf: ">=5.5"
-  espressif/usb_host_cdc_acm: "^2"
+  espressif/usb_host_cdc_acm:
+    version: "^2"
+    override_path: "../components/usb_host_cdc_acm"
   espressif/usb_host_ch34x_vcp: "^2"
   espressif/usb_host_cp210x_vcp: "^2"
   espressif/usb_host_vcp: "^1"
