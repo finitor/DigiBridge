@@ -3,6 +3,7 @@
 #if CONFIG_DIGIBRIDGE_TCI_RX
 
 #include "tci_rx.h"
+#include "tci_audio_format.h"
 #include "audio_capture.h"
 #include "board_config.h"
 #include "icom_lan.h"
@@ -408,12 +409,12 @@ struct AudioPacket {
 };
 struct AudioFrame {
     uint32_t header[16];
-    float samples[1920];
+    uint8_t samples[1920 * sizeof(float)];  // largest format: 960 frames, stereo float32
 };
 static_assert(sizeof(float) == 4 && offsetof(AudioFrame, samples) == 64,
               "TCI audio requires a 64-byte header and float32 samples");
 #if CONFIG_SPIRAM
-static constexpr size_t kPsramAudioPacketSlots = 65;  // 64 usable FIFO slots (1280 ms)
+static constexpr size_t kPsramAudioPacketSlots = 129;  // 128 usable FIFO slots (2560 ms)
 static constexpr size_t kFallbackAudioPacketSlots = 21;
 static AudioPacket *audio_packets = nullptr;
 static size_t audio_packet_count = 0;
@@ -460,6 +461,8 @@ static std::atomic<size_t> audio_ring_head{0};
 static std::atomic<size_t> audio_ring_tail{0};
 static std::atomic<bool> audio_work_queued{false};
 static AudioFrame audio_frame;
+// Written and read only on the HTTP server task; reset for each client.
+static TciRxFormat rx_format;
 
 static void record_max(std::atomic<uint32_t> &maximum, uint32_t value)
 {
@@ -569,22 +572,17 @@ static void send_audio_work(void *)
             record_max(max_queue_us, static_cast<uint32_t>(send_started - packet.queued_at));
             std::memset(audio_frame.header, 0, sizeof(audio_frame.header));
             audio_frame.header[1] = 48000;
-            audio_frame.header[2] = 3;
-            audio_frame.header[5] = packet.length;
+            audio_frame.header[2] = rx_format.int16 ? tci_sample_int16 : tci_sample_float32;
+            audio_frame.header[5] = packet.length / 2 * rx_format.channels;
             audio_frame.header[6] = 1;
-            audio_frame.header[7] = 2;
-            const float rx_gain = audio_rx_gain();
-            for (size_t i = 0; i < packet.length / 2; ++i) {
-                const uint16_t bits = static_cast<uint16_t>(packet.pcm[2 * i]) |
-                                      (static_cast<uint16_t>(packet.pcm[2 * i + 1]) << 8);
-                const float sample = (static_cast<int16_t>(bits) / 32768.0f) * rx_gain;
-                audio_frame.samples[2 * i] = sample;
-                audio_frame.samples[2 * i + 1] = sample;
-            }
+            audio_frame.header[7] = rx_format.channels;
+            const size_t payload = tci_encode_rx_audio(packet.pcm, packet.length / 2,
+                                                       audio_rx_gain(), rx_format,
+                                                       audio_frame.samples);
             httpd_ws_frame_t frame = {};
             frame.type = HTTPD_WS_TYPE_BINARY;
             frame.payload = reinterpret_cast<uint8_t *>(audio_frame.header);
-            frame.len = sizeof(audio_frame.header) + packet.length * sizeof(float);
+            frame.len = sizeof(audio_frame.header) + payload;
             const esp_err_t err = httpd_ws_send_frame_async(handle, packet.fd, &frame);
             const uint32_t send_us = static_cast<uint32_t>(esp_timer_get_time() - send_started);
             record_max(max_send_us, send_us);
@@ -1146,6 +1144,7 @@ static esp_err_t on_handshake(httpd_req_t *req)
     wifi_tx_power_reset.store(true);
     generation.fetch_add(1);
     streaming.store(false);
+    rx_format = {};
     audio_drops.store(0);
     char burst[640];
     const uint32_t vfo_b_hz = vfo_b_frequency.load() ? vfo_b_frequency.load() : hz;
@@ -1349,6 +1348,10 @@ static esp_err_t on_message(httpd_req_t *req)
         const char *response = nullptr;
         if (std::strcmp(cmd, "audio_samplerate:48000") == 0) {
             response = "audio_samplerate:48000;";
+        } else if (const char *format = tci_audio_format_command(cmd, rx_format)) {
+            response = format;
+            ESP_LOGI(TAG, "TCI RX audio format: %s, %u channel(s)",
+                     rx_format.int16 ? "int16" : "float32", rx_format.channels);
         } else if (std::strcmp(cmd, "audio_start:0") == 0) {
             streaming.store(true);
             response = "audio_start:0;";

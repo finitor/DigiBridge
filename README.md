@@ -225,7 +225,7 @@ Prebuilt **ESP32-S3-DevKitC-1** binaries (TCI v1.9 + Icom LAN + Elecraft K3 CAT 
    - **ESP32-S3-DevKitC-1 — full TCI RX + TX + CAT** (recommended):
 
      ```bash
-     idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.devkitc1;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx" build
+     idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.devkitc1;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx;config/sdkconfig.psram-net" build
      ```
 
    - **ESP32-S3-USB-OTG — full TCI RX + TX + CAT**:
@@ -331,6 +331,10 @@ When `CONFIG_DIGIBRIDGE_WEB_UI` is enabled (on by default in `DigiBridge -> Enab
 ---
 
 ## Troubleshooting
+
+### TCI RX audio formats and slow Wi-Fi links
+
+RX audio is 48 kHz float32 stereo (about 3.1 Mbit/s) unless the client asks for less with `audio_stream_sample_type:int16;` and/or `audio_stream_channels:1;` (int16 mono is about 0.8 Mbit/s). WSJT-X and JTDX never ask and assume float32 stereo, so they need the better link. The choice lasts for one connection. On boards with PSRAM, `config/sdkconfig.psram-net` enlarges the TCP send buffer to keep more audio moving when Wi-Fi delays rise.
 
 ### TCI audio dropouts on mesh Wi-Fi (`wifi bssid`)
 

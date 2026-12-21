@@ -1,0 +1,5 @@
+# Boards with PSRAM only; list after sdkconfig.tci-rx, which sets a smaller buffer.
+# In-flight data limits TCI RX audio on a slow Wi-Fi link: 16 KB is only about
+# 43 ms of 48 kHz float32 stereo, the one format WSJT-X accepts.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=65535
